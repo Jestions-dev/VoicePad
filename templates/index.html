@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VoicePad 通用录音台</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Microsoft YaHei", sans-serif; background: #f5f7fa; color: #2d3748; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; }
+  header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 22px; }
+  .stats { font-size: 14px; color: #718096; }
+  .stats b { color: #2b6cb0; }
+  .btn { border: none; border-radius: 8px; padding: 10px 16px; font-size: 14px; cursor: pointer; background: #e2e8f0; color: #2d3748; }
+  .btn:hover { filter: brightness(0.95); }
+  .btn.primary { background: #2b6cb0; color: #fff; }
+  .btn.recording { background: #e53e3e; color: #fff; }
+  .btn.green { background: #38a169; color: #fff; }
+  .btn.danger { background: #e53e3e; color: #fff; padding: 4px 10px; font-size: 12px; }
+  .addbar { display: flex; gap: 8px; margin-bottom: 6px; }
+  .addbar input { flex: 1; padding: 10px 14px; font-size: 14px; border: 1px solid #e2e8f0; border-radius: 8px; outline: none; }
+  .addbar input:focus { border-color: #2b6cb0; }
+  .addhint { font-size: 12px; color: #a0aec0; margin-bottom: 20px; }
+  .group { margin-bottom: 28px; }
+  .group-title { font-size: 16px; font-weight: bold; color: #2b6cb0; border-left: 4px solid #2b6cb0; padding-left: 10px; margin-bottom: 12px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; display: flex; gap: 14px; align-items: flex-start; transition: border-color .15s, box-shadow .15s; }
+  .card.active { border-color: #e53e3e; box-shadow: 0 0 0 3px rgba(229, 62, 62, .15); }
+  .card.playing { border-color: #38a169; box-shadow: 0 0 0 3px rgba(56, 161, 105, .15); }
+  .num { flex: none; width: 30px; height: 30px; border-radius: 50%; background: #edf2f7; color: #4a5568; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: bold; }
+  .card.recorded .num { background: #c6f6d5; color: #276749; }
+  .body { flex: 1; min-width: 0; }
+  .text { font-size: 15px; line-height: 1.7; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: #e9d8fd; color: #6b46c1; margin-left: 8px; vertical-align: 2px; }
+  .meta { font-size: 12px; color: #a0aec0; margin-top: 4px; min-height: 16px; }
+  .actions { flex: none; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; min-width: 110px; }
+  .badge { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 10px; margin-top: 6px; }
+  .badge.no { background: #edf2f7; color: #a0aec0; }
+  .badge.yes { background: #c6f6d5; color: #276749; }
+  .timer { font-variant-numeric: tabular-nums; }
+  .hint { background: #ebf8ff; border: 1px solid #bee3f8; border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #2c5282; margin-bottom: 20px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>🎙 VoicePad 通用录音台</h1>
+    <div class="stats">已录 <b id="doneCount">0</b> / <b id="totalCount">0</b> 段</div>
+    <div class="actions" style="min-width:0">
+      <button class="btn" id="downloadAll">📦 打包下载全部</button>
+    </div>
+  </header>
+
+  <div class="hint">上方为基础稿段落，按顺序逐段录制即可；滚动到最下方，可添加自己的文本段落（一句话一句地加）。</div>
+
+  <div id="groups"></div>
+</div>
+
+<audio id="player" style="display:none"></audio>
+
+<script>
+const $ = s => document.querySelector(s);
+const groupsEl = $('#groups');
+let segments = [];
+let input = null;      // 底部添加栏的输入框（render 时创建）
+let rec = null;        // 当前录音器
+let recSegId = null;   // 正在录的段落 id
+let busy = false;      // 上传进行中，期间忽略所有录音点击
+
+/* ---------- WAV 编码 ---------- */
+function encodeWav(samples, sampleRate) {
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buf);
+  const wstr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); wstr(8, 'WAVE');
+  wstr(12, 'fmt '); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);            // PCM
+  view.setUint16(22, 1, true);            // 单声道
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  wstr(36, 'data'); view.setUint32(40, samples.length * 2, true);
+  let off = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+    off += 2;
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+/* ---------- 录音（MediaRecorder 原生采集，不经 JS 音频图，不丢数据） ---------- */
+let audioCtx = null;
+
+function ensureDecodeCtx() {
+  if (!audioCtx) audioCtx = new AudioContext();
+  return audioCtx;
+}
+
+function startRecorder() {
+  return navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus' : '';
+    const mr = new MediaRecorder(stream,
+      mime ? { mimeType: mime, audioBitsPerSecond: 192000 } : undefined);
+    let blob = null;
+    mr.ondataavailable = e => { if (e.data && e.data.size) blob = e.data; };
+    mr.start();
+    return {
+      mr, stream,
+      startTime: performance.now(),
+      elapsed() { return performance.now() - this.startTime; },
+      stop() {
+        return new Promise((resolve, reject) => {
+          mr.onerror = () => reject(new Error('recorder error'));
+          mr.onstop = async () => {
+            stream.getTracks().forEach(t => t.stop());
+            try {
+              const buf = await ensureDecodeCtx().decodeAudioData(await blob.arrayBuffer());
+              resolve(encodeWav(buf.getChannelData(0), buf.sampleRate));
+            } catch (e) { reject(e); }
+          };
+          mr.stop();
+        });
+      }
+    };
+  });
+}
+
+/* ---------- 渲染（顺序：基础稿区块 → 底部添加栏 → 我的段落） ---------- */
+function render() {
+  const done = segments.filter(s => s.recorded).length;
+  $('#doneCount').textContent = done;
+  $('#totalCount').textContent = segments.length;
+
+  const groups = new Map();
+  for (const s of segments) {
+    if (!groups.has(s.group)) groups.set(s.group, []);
+    groups.get(s.group).push(s);
+  }
+  const renderGroup = (name, list) => {
+    const g = document.createElement('div');
+    g.className = 'group';
+    g.innerHTML = `<div class="group-title">${name}</div>`;
+    list.forEach((s, i) => g.appendChild(card(s, s.num || i + 1)));
+    groupsEl.appendChild(g);
+  };
+
+  groupsEl.innerHTML = '';
+  const custom = groups.get('我的段落');
+  for (const [name, list] of groups) {
+    if (name === '我的段落') continue;   // 我的段落最后渲染
+    renderGroup(name, list);
+  }
+  groupsEl.appendChild(buildAddBar());    // 添加栏在底部、紧贴我的段落
+  if (custom) renderGroup('我的段落', custom);
+}
+
+/* ---------- 底部添加栏 ---------- */
+function buildAddBar() {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = `
+    <div class="addbar">
+      <input id="newText" type="text" maxlength="20" placeholder="想加什么就录什么，≤20 字，一句一条">
+      <button class="btn green" id="addBtn">➕ 添加</button>
+    </div>
+    <div class="addhint">添加的文本会出现在下方「我的段落」，可反复添加、逐段录制（覆盖/重听/打包同基础段落）；不需要的段落可点 🗑 删除。</div>`;
+  input = wrap.querySelector('#newText');
+  wrap.querySelector('#addBtn').onclick = addCustom;
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') addCustom(); });
+  return wrap;
+}
+
+function card(s, displayNum) {
+  const el = document.createElement('div');
+  el.className = 'card' + (s.recorded ? ' recorded' : '');
+  el.dataset.id = s.id;
+  const btn = document.createElement('div');
+  btn.className = 'actions';
+  const delBtn = s.type === 'custom'
+    ? `<button class="btn danger" title="删除此段（含录音）">🗑</button>` : '';
+  btn.innerHTML = `
+    <button class="btn primary rec">🎙 录音</button>
+    <button class="btn play" ${s.recorded ? '' : 'disabled'}>▶ 重听</button>
+    ${delBtn}
+    <div class="meta timer" style="width:100%;text-align:right"></div>
+    <span class="badge ${s.recorded ? 'yes' : 'no'}">${s.recorded ? '✓ 已录制' : '未录制'}</span>`;
+  el.innerHTML = `
+    <div class="num">${displayNum || ''}</div>
+    <div class="body">
+      <div class="text">${s.text}${s.type === 'custom' ? '<span class="tag">自定义</span>' : ''}</div>
+    </div>`;
+  el.appendChild(btn);
+  btn.querySelector('.rec').onclick = () => onRecClick(s, el);
+  btn.querySelector('.play').onclick = () => playSegment(s);
+  if (s.type === 'custom') {
+    btn.querySelector('.danger').onclick = () => delCustom(s);
+  }
+  return el;
+}
+
+/* ---------- 自定义段落 ---------- */
+async function addCustom() {
+  const text = input.value.trim();
+  if (!text) { alert('先输入文本'); return; }
+  try {
+    const r = await fetch('/api/segments/custom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text })
+    });
+    const j = await r.json();
+    if (!j.ok) { alert(j.error || '添加失败'); return; }
+    input.value = '';
+    await reload();
+  } catch (e) { alert('网络错误'); }
+}
+
+async function delCustom(s) {
+  if (!confirm(`删除自定义段：\n「${s.text}」\n（已录的音频会一并删除）`)) return;
+  try {
+    const r = await fetch(`/api/segments/custom/${s.id}`, { method: 'DELETE' });
+    if (!r.ok) { alert('删除失败'); return; }
+    await reload();
+  } catch (e) { alert('网络错误'); }
+}
+
+/* ---------- 录制逻辑（串行化：一次一个动作，上传完成才解锁） ---------- */
+async function onRecClick(s, el) {
+  if (busy) return;
+  if (rec && recSegId === s.id) {          // 停止并保存
+    await stopAndSave(s);
+    return;
+  }
+  if (rec) {                               // 别的段在录 → 先存掉它，再开新段
+    const old = segments.find(x => x.id === recSegId);
+    const oldEl = document.querySelector(`.card[data-id="${old.id}"]`);
+    await stopAndSave(old, oldEl);
+  }
+  try {
+    rec = await startRecorder();
+    recSegId = s.id;
+    el.classList.add('active');
+    const b = el.querySelector('.rec');
+    b.textContent = '■ 停止';
+    b.classList.add('recording');
+    tick(el);
+  } catch (e) {
+    alert('无法访问麦克风，请检查浏览器权限设置');
+  }
+}
+
+async function stopAndSave(s, el) {
+  const cardEl = el || document.querySelector(`.card[data-id="${s.id}"]`);
+  cardEl.querySelector('.rec').textContent = '保存中…';
+  let blob;
+  try {
+    blob = await rec.stop();               // 含 webm 解码 + WAV 编码
+  } catch (e) {
+    alert('录音处理失败，请重录这一段');
+    rec = null;
+    recSegId = null;
+    cardEl.classList.remove('active');
+    cardEl.querySelector('.rec').textContent = '🎙 录音';
+    cardEl.querySelector('.timer').textContent = '';
+    return;
+  }
+  rec = null;
+  recSegId = null;
+  cardEl.classList.remove('active');
+  const b = cardEl.querySelector('.rec');
+  b.textContent = '🎙 录音';
+  b.classList.remove('recording');
+  cardEl.querySelector('.timer').textContent = '';
+  return upload(s, blob, cardEl);
+}
+
+async function upload(s, blob, cardEl) {
+  busy = true;
+  try {
+    const r = await fetch(`/api/record/${s.id}`, { method: 'POST', body: blob });
+    const j = await r.json();
+    if (!j.ok) throw new Error('server error');
+    s.recorded = true;
+    render();
+    const c = document.querySelector(`.card[data-id="${s.id}"]`);
+    c.querySelector('.badge').textContent = '✓ 已录制';
+    c.classList.add('recorded');
+    c.querySelector('.meta').textContent = `已保存（${(blob.size / 1048576).toFixed(2)} MB）`;
+  } catch (e) {
+    alert(`第 ${s.num || s.id} 段保存失败，请重录这一段`);
+    cardEl.querySelector('.meta').textContent = '✗ 保存失败，请重录';
+  } finally {
+    busy = false;
+  }
+}
+
+function tick(el) {
+  if (recSegId !== el.dataset.id) return;
+  el.querySelector('.timer').textContent =
+    '⏱ ' + (rec.elapsed() / 1000).toFixed(1) + ' 秒';
+  setTimeout(() => tick(el), 200);
+}
+
+/* ---------- 重听 ---------- */
+function playSegment(s) {
+  const player = $('#player');
+  player.src = `/audio/${s.id}?t=${Date.now()}`;   // 时间戳绕过浏览器缓存
+  player.play();
+  const card = document.querySelector(`.card[data-id="${s.id}"]`);
+  card.classList.add('playing');
+  player.onended = () => card.classList.remove('playing');
+}
+
+/* ---------- 数据加载 ---------- */
+async function reload() {
+  const r = await fetch('/api/segments');
+  segments = await r.json();
+  render();
+}
+
+$('#downloadAll').onclick = () => { window.location.href = '/api/download_all'; };
+
+reload();
+</script>
+</body>
+</html>
