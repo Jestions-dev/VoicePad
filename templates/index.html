@@ -40,6 +40,13 @@
   .badge.yes { background: #c6f6d5; color: #276749; }
   .timer { font-variant-numeric: tabular-nums; }
   .hint { background: #ebf8ff; border: 1px solid #bee3f8; border-radius: 8px; padding: 10px 14px; font-size: 13px; color: #2c5282; margin-bottom: 20px; }
+  .micbar { display: flex; align-items: center; gap: 10px; background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px 14px; margin-bottom: 14px; font-size: 13px; }
+  .micbar.ok { border-color: #38a169; }
+  .micbar .name { color: #718096; font-size: 12px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #micSelect { max-width: 240px; font-size: 12px; padding: 3px 6px; border: 1px solid #e2e8f0; border-radius: 6px; color: #2d3748; }
+  .meter { flex: 1; min-width: 90px; height: 10px; background: #edf2f7; border-radius: 5px; overflow: hidden; }
+  .meter-fill { height: 100%; width: 0%; background: #38a169; transition: width .07s linear; }
+  .meter-fill.hot { background: #e53e3e; }
 </style>
 </head>
 <body>
@@ -53,6 +60,13 @@
   </header>
 
   <div class="hint">上方为基础稿段落，按顺序逐段录制即可；滚动到最下方，可添加自己的文本段落（一句话一句地加）。</div>
+
+  <div class="micbar" id="micBar">
+    <span id="micState">🎤 麦克风未开启</span>
+    <select id="micSelect" title="选择输入设备"></select>
+    <div class="meter"><div class="meter-fill" id="meterFill"></div></div>
+    <button class="btn" id="micToggle" style="padding:6px 12px;font-size:13px">开启</button>
+  </div>
 
   <div id="groups"></div>
 </div>
@@ -91,42 +105,131 @@ function encodeWav(samples, sampleRate) {
   return new Blob([buf], { type: 'audio/wav' });
 }
 
-/* ---------- 录音（MediaRecorder 原生采集，不经 JS 音频图，不丢数据） ---------- */
-let audioCtx = null;
+/* ---------- 麦克风常驻（提前开好 + 实时电平；点录音直接用，不再现开现关） ---------- */
+let audioCtx = null;      // 解码用
+let micStream = null;     // 常驻麦克风流
+let micCtx = null;        // 电平分析用
+let analyser = null;
+let meterActive = false;
 
 function ensureDecodeCtx() {
   if (!audioCtx) audioCtx = new AudioContext();
   return audioCtx;
 }
 
-function startRecorder() {
-  return navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
-    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-      ? 'audio/webm;codecs=opus' : '';
-    const mr = new MediaRecorder(stream,
-      mime ? { mimeType: mime, audioBitsPerSecond: 192000 } : undefined);
-    let blob = null;
-    mr.ondataavailable = e => { if (e.data && e.data.size) blob = e.data; };
-    mr.start();
-    return {
-      mr, stream,
-      startTime: performance.now(),
-      elapsed() { return performance.now() - this.startTime; },
-      stop() {
-        return new Promise((resolve, reject) => {
-          mr.onerror = () => reject(new Error('recorder error'));
-          mr.onstop = async () => {
-            stream.getTracks().forEach(t => t.stop());
-            try {
-              const buf = await ensureDecodeCtx().decodeAudioData(await blob.arrayBuffer());
-              resolve(encodeWav(buf.getChannelData(0), buf.sampleRate));
-            } catch (e) { reject(e); }
-          };
-          mr.stop();
-        });
-      }
-    };
-  });
+async function initMic(deviceId) {
+  if (micStream && micStream.getAudioTracks().some(t => t.readyState === 'live')) {
+    const cur = micStream.getAudioTracks()[0].getSettings().deviceId;
+    if (!deviceId || deviceId === cur) return true;
+    micStream.getTracks().forEach(t => t.stop());
+    micStream = null;
+  }
+  try {
+    // 关掉 回声消除/降噪：原始信号正是训练素材要的，也避免处理链在录音开头的启动噪声
+    const constraints = { audio: { echoCancellation: false, noiseSuppression: false } };
+    if (deviceId) constraints.audio.deviceId = { exact: deviceId };
+    micStream = await navigator.mediaDevices.getUserMedia(constraints);
+    const track = micStream.getAudioTracks()[0];
+    $('#micState').textContent = '🎤 麦克风已就绪';
+    $('#micBar').classList.add('ok');
+    $('#micToggle').textContent = '释放';
+    track.onended = () => setMicOff('麦克风被断开');
+    const st = track.getSettings ? track.getSettings() : {};
+    if (st.deviceId) {
+      const sel = $('#micSelect');
+      if ([...sel.options].some(o => o.value === st.deviceId)) sel.value = st.deviceId;
+      try { localStorage.setItem('voicepad_mic', st.deviceId); } catch (e) {}
+    }
+    if (!micCtx) micCtx = new AudioContext();
+    if (micCtx.state === 'suspended') micCtx.resume();
+    const src = micCtx.createMediaStreamSource(micStream);
+    analyser = micCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    src.connect(analyser);
+    if (!meterActive) { meterActive = true; meterLoop(); }
+    return true;
+  } catch (e) {
+    setMicOff('未授权或不可用');
+    return false;
+  }
+}
+
+async function listMics() {
+  try {
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+    const sel = $('#micSelect');
+    sel.innerHTML = '';
+    devs.forEach((d, i) => {
+      const o = document.createElement('option');
+      o.value = d.deviceId;
+      o.textContent = d.label || ('麦克风 ' + (i + 1));
+      sel.appendChild(o);
+    });
+    if (micStream) {
+      const cur = micStream.getAudioTracks()[0].getSettings().deviceId;
+      if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+    }
+    return devs;
+  } catch (e) { return []; }
+}
+
+function setMicOff(msg) {
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  analyser = null;
+  meterActive = false;
+  $('#micState').textContent = '🎤 ' + (msg || '麦克风未开启');
+  $('#micBar').classList.remove('ok');
+  $('#micToggle').textContent = '开启';
+  $('#meterFill').style.width = '0%';
+}
+
+function meterLoop() {
+  if (!meterActive || !analyser) return;
+  const buf = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(buf);
+  let s = 0;
+  for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; s += v * v; }
+  const rms = Math.sqrt(s / buf.length);
+  const db = 20 * Math.log10(rms + 1e-9);            // dB 刻度：-60dB → 0%，0dB → 100%
+  const pct = Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+  const fill = $('#meterFill');
+  fill.style.width = pct.toFixed(0) + '%';
+  fill.classList.toggle('hot', pct > 92);
+  requestAnimationFrame(meterLoop);
+}
+
+/* ---------- 录音（MediaRecorder 原生采集，用的是常驻麦克风） ---------- */
+async function startRecorder() {
+  if (!micStream) {
+    const ok = await initMic();
+    if (!ok) throw new Error('no mic');
+  }
+  const stream = micStream;
+  const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+    ? 'audio/webm;codecs=opus' : '';
+  const mr = new MediaRecorder(stream,
+    mime ? { mimeType: mime, audioBitsPerSecond: 192000 } : undefined);
+  let blob = null;
+  mr.ondataavailable = e => { if (e.data && e.data.size) blob = e.data; };
+  mr.start();
+  return {
+    mr, stream,
+    startTime: performance.now(),
+    elapsed() { return performance.now() - this.startTime; },
+    stop() {
+      return new Promise((resolve, reject) => {
+        mr.onerror = () => reject(new Error('recorder error'));
+        mr.onstop = async () => {
+          // 注意：这里不释放麦克风——保持常驻
+          try {
+            const buf = await ensureDecodeCtx().decodeAudioData(await blob.arrayBuffer());
+            resolve(encodeWav(buf.getChannelData(0), buf.sampleRate));
+          } catch (e) { reject(e); }
+        };
+        mr.stop();
+      });
+    }
+  };
 }
 
 /* ---------- 渲染（顺序：基础稿区块 → 底部添加栏 → 我的段落） ---------- */
@@ -304,15 +407,17 @@ function tick(el) {
   setTimeout(() => tick(el), 200);
 }
 
-/* ---------- 重听 ---------- */
-function playSegment(s) {
+/* ---------- 播放：重听录音 ---------- */
+function playUrl(url, s) {
   const player = $('#player');
-  player.src = `/audio/${s.id}?t=${Date.now()}`;   // 时间戳绕过浏览器缓存
+  player.src = url;                                // 时间戳绕过浏览器缓存
   player.play();
   const card = document.querySelector(`.card[data-id="${s.id}"]`);
   card.classList.add('playing');
   player.onended = () => card.classList.remove('playing');
 }
+
+function playSegment(s) { playUrl(`/audio/${s.id}?t=${Date.now()}`, s); }
 
 /* ---------- 数据加载 ---------- */
 async function reload() {
@@ -323,7 +428,24 @@ async function reload() {
 
 $('#downloadAll').onclick = () => { window.location.href = '/api/download_all'; };
 
-reload();
+$('#micToggle').onclick = async () => {
+  if (micStream) setMicOff('麦克风未开启');
+  else await initMic($('#micSelect').value || undefined);
+};
+$('#micSelect').onchange = async () => {
+  setMicOff('切换中…');
+  await initMic($('#micSelect').value);
+};
+// 浏览器策略：用户手势后才允许音频处理，兜底恢复
+document.addEventListener('click', () => { if (micCtx && micCtx.state === 'suspended') micCtx.resume(); });
+
+(async () => {
+  let saved = null;
+  try { saved = localStorage.getItem('voicepad_mic'); } catch (e) {}
+  await initMic(saved || undefined);   // 打开页面就把麦克风开好、电平跑起来
+  await listMics();                    // 授权后设备名才可读，列出供手动切换
+  reload();
+})();
 </script>
 </body>
 </html>
